@@ -1,0 +1,20 @@
+# Ignora arquivos pesados de documentacao/instaladores locais para manter o repositorio GitHub leve
+Freenove_ESP32_S3_WROOM_Board-main/
+PCB/CONTROLE_DE_PESSOAS_VAN_ONIBUS_backup/
+*.pt
+*.epru
+*.pdf
+*.PDF
+*.doc
+*.jpeg
+*.jpg
+*.png
+*.webp
+
+# Temporarios de compilacao e Python
+__pycache__/
+*.pyc
+build_ota_temp/
+Firmware_Sensor_ESP/build/
+Firmware_TELA_ESP/build/
+
