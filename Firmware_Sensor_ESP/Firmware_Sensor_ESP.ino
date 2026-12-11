@@ -42,7 +42,7 @@
 // ==============================================================================
 // 1. VERSÃO DO FIRMWARE & REPOSITÓRIO GITHUB (OTA REMOTO VIA 4G VIVO)
 // ==============================================================================
-#define FIRMWARE_VERSION        "1.1.0"
+#define FIRMWARE_VERSION        "1.1.1"
 
 // Preencha com seu usuário e nome do repositório criado no GitHub:
 const char* GITHUB_USUARIO      = "rbttechdatabase-dev";       // Organização/Usuário GitHub
@@ -162,6 +162,11 @@ struct DadosGPS {
 
 DadosGPS infoGPS = { false, 0.0, 0.0, 0.0f, "", "" };
 bool sim7600Iniciado = false;
+unsigned long ultimoFixGpsOkMs = 0;
+unsigned long ultimaChecagemEstadoGpsMs = 0;
+unsigned long ultimoReinicioGpsMs = 0;
+const unsigned long INTERVALO_CHECAGEM_ESTADO_GPS_MS  = 30000;  // Verifica AT+CGPS? a cada 30s quando sem fix
+const unsigned long INTERVALO_REINICIO_GPS_TRAVADO_MS = 600000; // Reinicia motor GNSS se ficar >10 min sem fix
 
 // Controle de âncora espacial para cálculo Haversine de 50 metros
 bool ancoraRotaDefinida = false;
@@ -438,24 +443,68 @@ bool modemEstaRespondendo() {
   return false;
 }
 
-void ativarGPS() {
+bool ativarGPS() {
+  // Garante que o proprio SIM7600 religue o motor GNSS apos qualquer oscilacao/reset de energia
+  enviarComandoAT("AT+CGPSAUTO=1", 1000);
+
   String respCheck = enviarComandoAT("AT+CGPS?", 1000);
   if (respCheck.indexOf("+CGPS: 1") != -1) {
     Serial.println("[SIM7600] GPS ja estava ativo!");
     sim7600Iniciado = true;
-    return;
+    return true;
   }
 
   String respGPS = enviarComandoAT("AT+CGPS=1,1", 2000);
   if (respGPS.indexOf("OK") != -1 || respGPS.indexOf("already") != -1) {
-    Serial.println("[SIM7600] >>> GPS ativado com sucesso (Standalone)! <<<");
+    Serial.println("[SIM7600] >>> GPS ativado com sucesso (Standalone + Auto-Start)! <<<");
     sim7600Iniciado = true;
-  } else {
-    String respGPS2 = enviarComandoAT("AT+CGPS=1", 1000);
-    if (respGPS2.indexOf("OK") != -1 || respGPS2.indexOf("already") != -1) {
-      Serial.println("[SIM7600] >>> GPS ativado com sucesso! <<<");
-    }
+    return true;
+  }
+
+  String respGPS2 = enviarComandoAT("AT+CGPS=1", 1000);
+  if (respGPS2.indexOf("OK") != -1 || respGPS2.indexOf("already") != -1) {
+    Serial.println("[SIM7600] >>> GPS ativado com sucesso! <<<");
     sim7600Iniciado = true;
+    return true;
+  }
+
+  Serial.println("[SIM7600 AVISO] Falha ao ativar GPS agora. Watchdog tentara novamente automaticamente.");
+  sim7600Iniciado = true;
+  return false;
+}
+
+void verificarERecuperarGPS() {
+  if (otaEmAndamento) return;
+
+  unsigned long agora = millis();
+  if (infoGPS.fixValido) {
+    ultimoFixGpsOkMs = agora;
+    return;
+  }
+
+  if (agora - ultimaChecagemEstadoGpsMs < INTERVALO_CHECAGEM_ESTADO_GPS_MS) {
+    return;
+  }
+  ultimaChecagemEstadoGpsMs = agora;
+
+  String respCheck = enviarComandoAT("AT+CGPS?", 1000);
+  if (respCheck.indexOf("+CGPS: 1") == -1) {
+    Serial.println("\n[WATCHDOG GPS] Motor GNSS encontrado DESLIGADO (possivel reset do SIM7600)! Reativando...");
+    enviarComandoAT("ATE0", 500);
+    enviarComandoAT("AT+CTZU=1", 1000);
+    ativarGPS();
+    ultimoReinicioGpsMs = agora;
+    return;
+  }
+
+  // Se o GNSS reporta ligado (+CGPS: 1), mas esta sem fix continuo ha >10 min, reinicia o motor GNSS
+  if ((agora - ultimoFixGpsOkMs >= INTERVALO_REINICIO_GPS_TRAVADO_MS) &&
+      (agora - ultimoReinicioGpsMs >= INTERVALO_REINICIO_GPS_TRAVADO_MS)) {
+    Serial.println("\n[WATCHDOG GPS] GPS sem fix ha >10 min apesar de ativo. Reiniciando motor GNSS (AT+CGPS=0 -> 1,1)...");
+    enviarComandoAT("AT+CGPS=0", 2000);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ativarGPS();
+    ultimoReinicioGpsMs = millis();
   }
 }
 
@@ -1207,6 +1256,7 @@ void atualizarTelemetriaGPS() {
     infoGPS.fixValido     = valido;
 
     if (valido) {
+      ultimoFixGpsOkMs = millis();
       if (rtcEpochBase == 0) {
         sincronizarRelogioInterno();
       }
@@ -1765,11 +1815,12 @@ void tarefaTelemetriaCore0(void *pvParameters) {
   Serial.printf("[TASK CORE 0] Tarefa 4G + Rota 50m + OTA Remoto INICIADA (FW v%s).\n", FIRMWARE_VERSION);
 
   vTaskDelay(pdMS_TO_TICKS(3000));
+  // Se acabou de atualizar via OTA, enfileira confirmacao garantida para o BigQuery
+  if (versaoAnteriorPosOta.length() > 0) {
+    enfileirarEventoTelemetria("OTA_OK");
+    versaoAnteriorPosOta = "";
+  }
   if (conectarRede4G()) {
-    // Se acabou de atualizar via OTA, registra confirmação no BigQuery
-    if (versaoAnteriorPosOta.length() > 0) {
-      enfileirarEventoTelemetria("OTA_OK");
-    }
     // Descarrega eventuais eventos offline retidos antes de checar novo OTA
     descarregarEventosFlash();
     verificarEExecutarOTA(true);
@@ -1805,6 +1856,9 @@ void tarefaTelemetriaCore0(void *pvParameters) {
           descarregarEventosFlash();
         }
       }
+
+      // Garante que o motor GNSS/GPS continue ligado mesmo apos oscilacoes/resets silenciosos do SIM7600
+      verificarERecuperarGPS();
     }
 
     // 3. Processa eventos prioritários imediatos (ENTRADA, SAIDA, RESET, MANUAL) em ordem FIFO estrita
