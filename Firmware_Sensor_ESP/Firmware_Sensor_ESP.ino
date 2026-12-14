@@ -1388,41 +1388,114 @@ bool requisitarGetGitHubSim7600(const char* url, char* rxBuf, size_t rxBufCap, b
     return false;
   }
 
-  while (simSerial.available()) simSerial.read();
-  char cmdRead[48];
-  snprintf(cmdRead, sizeof(cmdRead), "AT+HTTPREAD=0,%d", contentLen);
-  simSerial.println(cmdRead);
-
-  size_t pos = 0;
+  // Leitura paginada (<= 1024 bytes por comando) com parser de frames "+HTTPREAD: DATA,<n>"
+  // Evita que cabeçalhos "+HTTPREAD: DATA,1500" do SIM7600SA vazem para o meio do Base64!
+  const int MAX_HTTPREAD_FATIA = 1024;
+  int lidos = 0;
   rxBuf[0] = '\0';
-  unsigned long tInicioRead = millis();
-  unsigned long tUltimoByte = millis();
-  bool encontrouFim = false;
+  bool erroLeitura = false;
 
-  while ((millis() - tInicioRead < 15000) && (millis() - tUltimoByte < 2500)) {
-    while (simSerial.available()) {
-      char c = (char)simSerial.read();
-      if (pos < rxBufCap - 1) {
-        rxBuf[pos++] = c;
+  while (lidos < contentLen && !erroLeitura) {
+    int pedir = contentLen - lidos;
+    if (pedir > MAX_HTTPREAD_FATIA) pedir = MAX_HTTPREAD_FATIA;
+
+    while (simSerial.available()) simSerial.read();
+    char cmdRead[48];
+    snprintf(cmdRead, sizeof(cmdRead), "AT+HTTPREAD=%d,%d", lidos, pedir);
+    simSerial.println(cmdRead);
+
+    int faltamFatia = pedir;
+    bool viuFimFatia = false;
+    unsigned long tInicioFatia = millis();
+
+    while (faltamFatia > 0 && (millis() - tInicioFatia < 8000)) {
+      String linha = "";
+      unsigned long tLinha = millis();
+      while (millis() - tLinha < 3000) {
+        if (simSerial.available()) {
+          char c = (char)simSerial.read();
+          if (c == '\n') break;
+          if (c != '\r') linha += c;
+        } else {
+          delay(1);
+        }
       }
-      tUltimoByte = millis();
+      linha.trim();
+      if (linha.length() == 0 || linha == "OK") continue;
+      if (linha == "ERROR" || linha.startsWith("+CME ERROR")) {
+        erroLeitura = true;
+        break;
+      }
+
+      int nBytesFrame = -1;
+      int idxData = linha.indexOf("+HTTPREAD: DATA,");
+      if (idxData != -1) {
+        nBytesFrame = linha.substring(idxData + 16).toInt();
+      } else {
+        int idxHdr = linha.indexOf("+HTTPREAD:");
+        if (idxHdr != -1) {
+          String resto = linha.substring(idxHdr + 10);
+          resto.trim();
+          if (resto.length() > 0 && isDigit(resto[0])) {
+            nBytesFrame = resto.toInt();
+          }
+        }
+      }
+
+      if (nBytesFrame == 0) {
+        viuFimFatia = true;
+        break;
+      }
+
+      if (nBytesFrame > 0) {
+        int lidosFrame = 0;
+        unsigned long tUltimoByte = millis();
+        while (lidosFrame < nBytesFrame && (millis() - tUltimoByte < 2500)) {
+          if (simSerial.available()) {
+            char c = (char)simSerial.read();
+            if ((size_t)lidos < rxBufCap - 1) {
+              rxBuf[lidos++] = c;
+            }
+            lidosFrame++;
+            tUltimoByte = millis();
+          } else {
+            delay(1);
+          }
+        }
+        if (lidosFrame != nBytesFrame) {
+          erroLeitura = true;
+          break;
+        }
+        faltamFatia -= lidosFrame;
+      }
     }
-    rxBuf[pos] = '\0';
 
-    if (strstr(rxBuf, "|END#") != NULL) {
-      encontrouFim = true;
-      // Drena trailer residual (+HTTPREAD: 0 / OK) do SIM7600
-      unsigned long tDrain = millis();
-      while (millis() - tDrain < 40) {
-        while (simSerial.available()) simSerial.read();
-        delay(2);
-      }
+    if (erroLeitura || faltamFatia != 0) {
+      erroLeitura = true;
       break;
     }
-    delay(1);
+
+    // Drena o trailer "\r\n+HTTPREAD: 0\r\n" desta fatia antes de pedir a proxima
+    if (!viuFimFatia) {
+      String trailer = "";
+      unsigned long tDrain = millis();
+      unsigned long tSilencio = millis();
+      while ((millis() - tDrain < 200) && (millis() - tSilencio < 35)) {
+        if (simSerial.available()) {
+          trailer += (char)simSerial.read();
+          tSilencio = millis();
+          if (trailer.indexOf("+HTTPREAD: 0") != -1) break;
+        } else {
+          delay(1);
+        }
+      }
+    }
   }
 
-  if (!encontrouFim) {
+  rxBuf[lidos] = '\0';
+
+  if (erroLeitura || lidos != contentLen || strstr(rxBuf, "|END#") == NULL) {
+    Serial.printf("[OTA GITHUB AVISO] Leitura HTTPREAD incompleta (%d/%d bytes).\n", lidos, contentLen);
     enviarComandoAT("AT+HTTPTERM", 500);
     sessaoAberta = false;
     return false;
